@@ -1,6 +1,9 @@
 import re
+import os
+import threading
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime
+from typing import Optional
 
 import pikepdf
 import pdfplumber
@@ -300,11 +303,23 @@ def gerar_planilha(resultados: list, caminho_saida: Path):
     wb.save(caminho_saida)
 
 
-def executar_processamento(caminho_pasta: str, apenas_pasta_atual: bool, callback_log=None, callback_progresso=None):
+def executar_processamento(
+    caminho_pasta: str,
+    apenas_pasta_atual: bool,
+    callback_log=None,
+    callback_progresso=None,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    evento_cancelamento: Optional[threading.Event] = None,
+    callback_status=None
+):
     """Função principal executada pela interface."""
     def log(msg):
         if callback_log:
             callback_log(msg)
+
+    def cancelado():
+        return evento_cancelamento is not None and evento_cancelamento.is_set()
 
     pasta = Path(caminho_pasta)
     if not pasta.exists() or not pasta.is_dir():
@@ -313,21 +328,99 @@ def executar_processamento(caminho_pasta: str, apenas_pasta_atual: bool, callbac
 
     if apenas_pasta_atual:
         log("🔍 Buscando PDFs apenas na pasta selecionada (ignorando subpastas)...")
-        arquivos_pdf = sorted(pasta.glob("*.pdf"))
     else:
         log("🔍 Buscando PDFs na pasta e em todas as subpastas...")
-        arquivos_pdf = sorted(pasta.rglob("*.pdf"))
+
+    if data_inicio or data_fim:
+        log("📅 Filtrando pela data de modificação (limites inclusivos)...")
+    if callback_status:
+        callback_status("Varrendo as pastas...")
+
+    arquivos_pdf = []
+    pastas_verificadas = 0
+    pdfs_verificados = 0
+    erro_varredura = None
+
+    def registrar_erro_varredura(erro):
+        nonlocal erro_varredura
+        erro_varredura = erro
+        log(f"⚠️ Não foi possível acessar uma pasta durante a varredura: {erro}")
+
+    for raiz, diretorios, arquivos in os.walk(
+        pasta,
+        topdown=True,
+        onerror=registrar_erro_varredura
+    ):
+        if cancelado():
+            break
+
+        if apenas_pasta_atual and Path(raiz) != pasta:
+            diretorios.clear()
+            continue
+
+        diretorios.sort()
+        if apenas_pasta_atual:
+            diretorios.clear()
+        arquivos.sort()
+        pastas_verificadas += 1
+        pasta_atual = Path(raiz)
+        if callback_status and (pastas_verificadas == 1 or pastas_verificadas % 10 == 0):
+            callback_status(f"Varrendo: {pasta_atual}")
+        if pastas_verificadas == 1 or pastas_verificadas % 10 == 0:
+            log(f"🔎 Varrendo pasta: {pasta_atual}")
+
+        for nome_arquivo in arquivos:
+            if cancelado():
+                break
+            if not nome_arquivo.lower().endswith(".pdf"):
+                continue
+
+            pdf = pasta_atual / nome_arquivo
+            pdfs_verificados += 1
+            if pdfs_verificados == 1 or pdfs_verificados % 50 == 0:
+                log(f"🔎 Verificando arquivos PDF: {pdfs_verificados} (último: {nome_arquivo})")
+
+            if data_inicio or data_fim:
+                try:
+                    data_modificacao = datetime.fromtimestamp(pdf.stat().st_mtime).date()
+                except OSError as erro:
+                    log(f"⚠️ Não foi possível verificar a data de modificação de {pdf.name}: {erro}")
+                    continue
+
+                if data_inicio and data_modificacao < data_inicio:
+                    continue
+                if data_fim and data_modificacao > data_fim:
+                    continue
+
+            arquivos_pdf.append(pdf)
+
+    arquivos_pdf.sort()
+    if erro_varredura is not None and not cancelado():
+        log("⚠️ A varredura terminou com pastas que não puderam ser acessadas.")
+
+    if cancelado():
+        log(f"⏹️ Varredura cancelada. {len(arquivos_pdf)} arquivo(s) PDF encontrado(s) até agora.")
 
     total = len(arquivos_pdf)
     if total == 0:
-        log("⚠️ Nenhum arquivo PDF encontrado no local especificado.")
-        return None
+        if cancelado():
+            log("📄 Nenhum arquivo foi processado antes do cancelamento.")
+        elif data_inicio or data_fim:
+            log("⚠️ Nenhum arquivo PDF encontrado dentro do intervalo de datas informado.")
+        else:
+            log("⚠️ Nenhum arquivo PDF encontrado no local especificado.")
+        if not cancelado():
+            return None
 
     log(f"📄 Encontrados {total} arquivo(s) PDF.\n")
     resultados = []
 
     for idx, caminho_pdf in enumerate(arquivos_pdf, start=1):
+        if cancelado():
+            break
         log(f"[{idx}/{total}] Processando: {caminho_pdf.name}")
+        if callback_status:
+            callback_status(f"Processando {idx}/{total}: {caminho_pdf.name}")
         res = processar_pdf(caminho_pdf)
         resultados.append(res)
         
@@ -338,5 +431,8 @@ def executar_processamento(caminho_pasta: str, apenas_pasta_atual: bool, callbac
     caminho_saida = obter_caminho_saida_unico(pasta)
     
     gerar_planilha(resultados, caminho_saida)
-    log(f"\n✅ Concluído! Planilha gerada em:\n{caminho_saida}")
+    if cancelado():
+        log(f"\n⏹️ Processamento cancelado. Planilha gerada com os resultados concluídos em:\n{caminho_saida}")
+    else:
+        log(f"\n✅ Concluído! Planilha gerada em:\n{caminho_saida}")
     return str(caminho_saida)
